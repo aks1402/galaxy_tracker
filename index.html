@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Galaxy Tracker</title>
+<!-- Open source libraries: astronomy-engine (MIT) for positions, Aladin Lite (GPL) for sky imagery -->
+<script src="https://cdn.jsdelivr.net/npm/astronomy-engine@2.1.19/astronomy.browser.min.js"></script>
+<style>
+  :root { color-scheme: dark; --bg:#0b0e17; --panel:#141927; --line:#262d40; --text:#e3e7f1; --dim:#8a93a8; --accent:#7cb7ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); }
+  h1 { font-size:18px; margin:0 12px 0 0; }
+  #clock { color:var(--dim); font-variant-numeric:tabular-nums; margin-right:auto; }
+  input, select, button { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 8px; font:inherit; }
+  input[type=number] { width:90px; }
+  button { cursor:pointer; }
+  main { display:grid; grid-template-columns:minmax(380px, 1fr) 1.2fr; height:calc(100vh - 56px); }
+  @media (max-width: 900px) { main { grid-template-columns:1fr; height:auto; } #sky { height:70vh; } }
+  #list { display:flex; flex-direction:column; min-height:0; border-right:1px solid var(--line); }
+  .controls { display:flex; flex-wrap:wrap; gap:8px; padding:10px 16px; align-items:center; }
+  .controls input[type=search] { flex:1; min-width:140px; }
+  .scroll { overflow:auto; flex:1; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th, td { text-align:left; padding:5px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { position:sticky; top:0; background:var(--panel); color:var(--dim); font-weight:600; }
+  tbody tr { cursor:pointer; }
+  tbody tr:hover, tbody tr:focus { background:#1c2336; outline:none; }
+  tr.sel { background:#22304d !important; }
+  tr.down td { color:var(--dim); }
+  .alt-up { color:#8fe0a0; }
+  #status { color:var(--dim); padding:6px 16px; margin:0; border-top:1px solid var(--line); }
+  #sky { position:relative; display:flex; flex-direction:column; min-height:0; }
+  #aladin { flex:1; min-height:300px; }
+  .skybar { display:flex; gap:8px; align-items:center; padding:8px 12px; border-top:1px solid var(--line); flex-wrap:wrap; }
+  #info { margin:0; color:var(--dim); flex:1; min-width:200px; }
+  #info b { color:var(--text); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Galaxy Tracker</h1>
+  <span id="clock"></span>
+  <label>Lat <input id="lat" type="number" step="0.01" min="-90" max="90"></label>
+  <label>Lon <input id="lon" type="number" step="0.01" min="-180" max="180"></label>
+  <button id="locate">Use my location</button>
+</header>
+<main>
+  <section id="list">
+    <div class="controls">
+      <select id="kind" aria-label="Object type">
+        <option value="planets">Solar system</option>
+        <option value="G">Galaxies</option>
+        <option value="neb">Nebulae</option>
+        <option value="GCl">Globular clusters</option>
+        <option value="OCl">Open clusters</option>
+        <option value="dso">All deep-sky</option>
+      </select>
+      <input id="q" type="search" placeholder="Search: M31, Andromeda, NGC 7000…" aria-label="Search">
+      <label><input id="upOnly" type="checkbox"> Above horizon only</label>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Name</th><th>Type</th><th>Mag</th><th>Alt</th><th>Az</th><th id="col6">Distance</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <p id="status">Loading…</p>
+  </section>
+  <section id="sky">
+    <div id="aladin"></div>
+    <div class="skybar">
+      <p id="info">Click an object to view it in real survey imagery.</p>
+      <select id="survey" aria-label="Sky survey">
+        <option value="P/DSS2/color">Visible (DSS2)</option>
+        <option value="P/allWISE/color">Infrared – NASA WISE satellite</option>
+        <option value="P/SPITZER/color">Infrared – NASA Spitzer</option>
+        <option value="P/GALEXGR6_7/color">Ultraviolet – NASA GALEX satellite</option>
+        <option value="P/Fermi/color">Gamma rays – NASA Fermi</option>
+        <option value="P/IRIS/color">Far infrared – IRAS (IRIS)</option>
+        <option value="P/Mellinger/color">Whole Milky Way (Mellinger)</option>
+      </select>
+    </div>
+  </section>
+</main>
+<script>
+const A$ = Astronomy;
+// Open catalog of ~13k NGC/IC objects (CC-BY-SA 4.0), pinned to a release.
+const NGC_URL = 'https://raw.githubusercontent.com/mattiaverga/OpenNGC/v20260501/database_files/NGC.csv';
+const MAG_LIMIT = 11; // keep the list to objects a small telescope can find
+const TYPES = { G:'Galaxy', GPair:'Galaxy pair', GTrpl:'Galaxy triplet', GGroup:'Galaxy group', GCl:'Globular cluster',
+  OCl:'Open cluster', PN:'Planetary nebula', Neb:'Nebula', HII:'HII region', RfN:'Reflection nebula',
+  EmN:'Emission nebula', SNR:'Supernova remnant', 'Cl+N':'Cluster + nebula', DrkN:'Dark nebula' };
+const NEB = new Set(['PN','Neb','HII','RfN','EmN','SNR','Cl+N','DrkN']);
+const GAL = new Set(['G','GPair','GTrpl','GGroup']);
+const BODIES = ['Sun','Moon','Mercury','Venus','Mars','Jupiter','Saturn','Uranus','Neptune','Pluto'];
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+let dso = [], selected = null, aladin = null;
+
+// "HH:MM:SS.s" / "+DD:MM:SS.s" -> decimal
+function sexa(s) {
+  const neg = s.trim().startsWith('-');
+  const [a, b = 0, c = 0] = s.replace(/^[+-]/, '').split(':').map(Number);
+  return (neg ? -1 : 1) * (a + b / 60 + c / 3600);
+}
+
+function parseNGC(text) {
+  const lines = text.split('\n');
+  const h = lines[0].split(';');
+  const col = n => h.indexOf(n);
+  const [iName, iType, iRA, iDec, iCon, iMaj, iB, iV, iM, iCommon] =
+    ['Name','Type','RA','Dec','Const','MajAx','B-Mag','V-Mag','M','Common names'].map(col);
+  const out = [];
+  for (let i = 1; i < lines.length; i++) {
+    const f = lines[i].split(';');
+    if (!TYPES[f[iType]] || !f[iRA] || !f[iDec]) continue;
+    const mag = parseFloat(f[iV] || f[iB]);
+    if (!(mag <= MAG_LIMIT)) continue;
+    const ngc = f[iName].replace(/^(NGC|IC)0*/, '$1 ');
+    const m = f[iM] ? 'M' + parseInt(f[iM], 10) : '';
+    const common = f[iCommon] ? f[iCommon].split(',')[0] : '';
+    out.push({
+      name: [m, common].filter(Boolean).join(' · ') || ngc,
+      search: [m, common, f[iCommon], ngc, f[iName]].join(' ').toLowerCase(),
+      ngc, type: f[iType], con: f[iCon], mag,
+      ra: sexa(f[iRA]), dec: sexa(f[iDec]),          // J2000: RA hours, Dec degrees
+      fov: Math.min(5, Math.max(0.2, (parseFloat(f[iMaj]) || 10) * 3 / 60)),
+    });
+  }
+  return out;
+}
+
+function observer() {
+  const lat = parseFloat($('lat').value), lon = parseFloat($('lon').value);
+  return new A$.Observer(isFinite(lat) ? Math.max(-90, Math.min(90, lat)) : 0, isFinite(lon) ? lon : 0, 0);
+}
+
+// Positions for "now". Returns rows with alt/az plus J2000 RA/Dec for the sky viewer.
+function compute(now) {
+  const obs = observer(), time = A$.MakeTime(now);
+  if ($('kind').value === 'planets') {
+    return BODIES.map(b => {
+      const j2000 = A$.Equator(b, time, obs, false, true);
+      const ofDate = A$.Equator(b, time, obs, true, true);
+      const hor = A$.Horizon(time, obs, ofDate.ra, ofDate.dec, 'normal');
+      let mag = null;
+      try { mag = A$.Illumination(b, time).mag; } catch (e) { /* not defined for every body */ }
+      const dist = b === 'Moon' ? Math.round(ofDate.dist * 149597870.7).toLocaleString() + ' km'
+                                : ofDate.dist.toFixed(3) + ' AU';
+      return { name: b, search: b.toLowerCase(), type: b === 'Sun' ? 'Star' : b === 'Moon' ? 'Moon' : 'Planet',
+               mag, alt: hor.altitude, az: hor.azimuth, extra: dist, ra: j2000.ra, dec: j2000.dec,
+               fov: b === 'Moon' || b === 'Sun' ? 2 : 0.5 };
+    });
+  }
+  // Catalog coords are J2000; precess to the equator of date before converting to alt/az.
+  const rot = A$.Rotation_EQJ_EQD(time);
+  return dso.map(o => {
+    const v = A$.RotateVector(rot, A$.VectorFromSphere(new A$.Spherical(o.dec, o.ra * 15, 1), time));
+    const eq = A$.EquatorFromVector(v);
+    const hor = A$.Horizon(time, obs, eq.ra, eq.dec, 'normal');
+    return Object.assign({}, o, { alt: hor.altitude, az: hor.azimuth, extra: o.con });
+  });
+}
+
+function matchesKind(o) {
+  const k = $('kind').value;
+  return k === 'planets' || k === 'dso' || (k === 'G' ? GAL.has(o.type) : k === 'neb' ? NEB.has(o.type) : o.type === k);
+}
+
+let current = [];
+function render() {
+  const now = new Date();
+  $('clock').textContent = now.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+  if ($('kind').value !== 'planets' && !dso.length) return;
+  const q = $('q').value.trim().toLowerCase(), upOnly = $('upOnly').checked;
+  current = compute(now)
+    .filter(o => matchesKind(o) && (!q || o.search.includes(q)) && (!upOnly || o.alt > 0))
+    .sort((a, b) => b.alt - a.alt);
+  $('col6').textContent = $('kind').value === 'planets' ? 'Distance' : 'Constellation';
+  $('rows').innerHTML = current.map((o, i) =>
+    `<tr tabindex="0" data-i="${i}" class="${o.alt <= 0 ? 'down' : ''} ${selected && selected.name === o.name ? 'sel' : ''}">
+      <td>${esc(o.name)}</td><td>${esc(TYPES[o.type] || o.type)}</td>
+      <td>${o.mag == null ? '–' : o.mag.toFixed(1)}</td>
+      <td class="${o.alt > 0 ? 'alt-up' : ''}">${o.alt.toFixed(1)}°</td><td>${o.az.toFixed(1)}°</td>
+      <td>${esc(o.extra)}</td></tr>`).join('');
+  const up = current.filter(o => o.alt > 0).length;
+  $('status').textContent = `${current.length} objects · ${up} above your horizon · updates every 5 s`;
+  if (selected) {
+    const s = current.find(o => o.name === selected.name);
+    if (s) showInfo(s);
+  }
+}
+
+function showInfo(o) {
+  const raH = o.ra, ra = `${Math.floor(raH)}h ${((raH % 1) * 60).toFixed(1)}m`;
+  $('info').innerHTML = `<b>${esc(o.name)}</b> ${o.ngc && o.ngc !== o.name ? " (" + esc(o.ngc) + ")" : ""} — ${esc(TYPES[o.type] || o.type)}.
+    RA ${ra}, Dec ${o.dec.toFixed(2)}° · Alt ${o.alt.toFixed(1)}°, Az ${o.az.toFixed(1)}°
+    ${o.alt > 0 ? '· <span class="alt-up">visible now</span>' : '· below horizon'}
+    ${o.type === 'Planet' || o.type === 'Moon' || o.type === 'Star' ? '<br>Imagery shows the background sky where it is right now.' : ''}`;
+}
+
+function select(o) {
+  selected = o;
+  showInfo(o);
+  if (aladin) { aladin.gotoRaDec(o.ra * 15, o.dec); aladin.setFoV(o.fov); }
+  document.querySelectorAll('#rows tr.sel').forEach(r => r.classList.remove('sel'));
+}
+
+$('rows').addEventListener('click', e => {
+  const tr = e.target.closest('tr');
+  if (tr) { select(current[tr.dataset.i]); tr.classList.add('sel'); }
+});
+$('rows').addEventListener('keydown', e => { if (e.key === 'Enter') e.target.click(); });
+['kind', 'q', 'upOnly', 'lat', 'lon'].forEach(id => $(id).addEventListener('input', () => {
+  localStorage.setItem('loc', JSON.stringify([$('lat').value, $('lon').value]));
+  render();
+}));
+$('survey').addEventListener('change', e => aladin && aladin.setImageSurvey(e.target.value));
+
+function locate() {
+  if (!navigator.geolocation) return;
+  navigator.geolocation.getCurrentPosition(p => {
+    $('lat').value = p.coords.latitude.toFixed(2);
+    $('lon').value = p.coords.longitude.toFixed(2);
+    $('lat').dispatchEvent(new Event('input'));
+  }, () => { $('status').textContent = 'Location denied — enter latitude/longitude manually.'; });
+}
+$('locate').addEventListener('click', locate);
+
+// Start: saved location, else Greenwich until the browser shares a location.
+const saved = JSON.parse(localStorage.getItem('loc') || 'null');
+[$('lat').value, $('lon').value] = saved || ['51.48', '0.00'];
+if (!saved) locate();
+render();
+setInterval(render, 5000);
+
+fetch(NGC_URL)
+  .then(r => { if (!r.ok) throw new Error(r.status); return r.text(); })
+  .then(t => { dso = parseNGC(t); render(); })
+  .catch(e => { $('status').textContent = 'Could not load the deep-sky catalog (' + e.message + '). Solar system still works.'; });
+
+</script>
+<script type="module">
+// Aladin Lite ships as an ES module; `aladin` and `select` are globals from the script above.
+import A from 'https://cdn.jsdelivr.net/npm/aladin-lite@3.9.5/dist/aladin.js';
+try {
+  await A.init;
+  aladin = A.aladin('#aladin', { survey: 'P/DSS2/color', fov: 2, target: '10.6847 41.2690', // M31
+    cooFrame: 'ICRS', showReticle: true, showLayersControl: false, showFullscreenControl: true });
+  aladin.setImageSurvey($('survey').value);
+  if (selected) select(selected);
+} catch (e) { $('info').textContent = 'Sky viewer failed to load: ' + (e.message || e); }
+</script>
+</body>
+</html>
